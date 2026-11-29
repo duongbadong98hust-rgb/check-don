@@ -26,7 +26,7 @@ Nick chính vẫn là quản trị cao nhất. Từ đây trở đi nick chính 
 5. Sao chép token vừa tạo (hết hạn sau khoảng 1 giờ, không sao).
 
 ## Bước 4 — Ghi vào `.env` và đổi sang token dùng lâu
-1. Chạy `cp .env.example .env`, mở `.env` và điền: `FB_APP_ID`, `FB_APP_SECRET`, `FB_USER_TOKEN` (token ở bước 3).
+1. Chạy `cp .env.example .env` (Windows: `copy .env.example .env`), mở `.env` và điền: `FB_APP_ID`, `FB_APP_SECRET`, `FB_USER_TOKEN` (token ở bước 3).
 2. Chạy: `npm run fb:token`
    Script tự đổi sang token dài hạn, tìm Page của bạn và **tự ghi `FB_PAGE_ID`, `FB_PAGE_TOKEN` vào `.env`** (không in token ra màn hình).
    Nếu nick phụ quản lý nhiều Page, script sẽ liệt kê; bạn điền `FB_PAGE_ID=<id>` rồi chạy lại.
