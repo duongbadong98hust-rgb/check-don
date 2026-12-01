@@ -116,6 +116,94 @@
     return toBlob(c, 0.45);
   }
 
+  // ---------- Google Drive (ảnh hàng nét cao) ----------
+  const GCID = CFG.GOOGLE_CLIENT_ID || '';
+  const driveOn = !!GCID;
+  const DRIVE_FOLDER_NAME = 'Check đơn';
+  let gTok = null;
+  try { gTok = JSON.parse(storageGet('g_tok') || 'null'); } catch { gTok = null; }
+  let tokenClient = null, tokWaiters = [];
+  const tokValid = () => !!(gTok && gTok.exp > Date.now());
+  function initTokenClient() {
+    if (tokenClient || !(window.google && google.accounts && google.accounts.oauth2)) return;
+    const done = (tok, err) => { const w = tokWaiters; tokWaiters = []; w.forEach((f) => f(tok, err)); };
+    tokenClient = google.accounts.oauth2.initTokenClient({
+      client_id: GCID,
+      scope: 'https://www.googleapis.com/auth/drive.file',
+      callback: (resp) => {
+        if (resp && resp.access_token) {
+          gTok = { t: resp.access_token, exp: Date.now() + (Number(resp.expires_in || 3600) - 120) * 1000 };
+          storageSet('g_tok', JSON.stringify(gTok)); storageSet('g_ok', '1');
+          done(resp.access_token);
+        } else done(null, resp && resp.error);
+      },
+      error_callback: (e) => done(null, e && e.type),
+    });
+  }
+  // Gọi NGAY trong lúc bấm nút (chưa await gì) để Safari cho mở cửa sổ đăng nhập Google
+  function ensureToken() {
+    if (tokValid()) return Promise.resolve(gTok.t);
+    initTokenClient();
+    if (!tokenClient) return Promise.reject(new Error('Chưa tải được phần đăng nhập Google. Kiểm tra mạng rồi thử lại.'));
+    return new Promise((res, rej) => {
+      tokWaiters.push((t, e) => (t ? res(t) : rej(new Error('Chưa đăng nhập được Google' + (e ? ` (${e})` : '') + '. Bấm lại và chọn tài khoản Gmail của shop.'))));
+      tokenClient.requestAccessToken({ prompt: storageGet('g_ok') ? '' : 'consent' });
+    });
+  }
+  function tokExpired() { gTok = null; storageSet('g_tok', 'null'); }
+  async function gfetch(tok, url, opt = {}) {
+    const r = await fetch(url, { ...opt, headers: { ...(opt.headers || {}), Authorization: 'Bearer ' + tok } });
+    if (r.status === 401) { tokExpired(); throw new Error('Phiên đăng nhập Google đã hết, bấm lại nút để đăng nhập lại.'); }
+    return r;
+  }
+  async function driveFolder(tok, fresh) {
+    if (!fresh) { const c = storageGet('g_folder'); if (c) return c; }
+    const q = encodeURIComponent(`name='${DRIVE_FOLDER_NAME}' and mimeType='application/vnd.google-apps.folder' and trashed=false`);
+    const r = await gfetch(tok, `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id)&spaces=drive`);
+    if (!r.ok) throw new Error('Drive lỗi ' + r.status);
+    let id = (await r.json()).files?.[0]?.id;
+    if (!id) {
+      const c = await gfetch(tok, 'https://www.googleapis.com/drive/v3/files?fields=id', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: DRIVE_FOLDER_NAME, mimeType: 'application/vnd.google-apps.folder' }),
+      });
+      if (!c.ok) throw new Error('Không tạo được thư mục trên Drive (' + c.status + ')');
+      id = (await c.json()).id;
+    }
+    storageSet('g_folder', id);
+    return id;
+  }
+  async function driveUpload(tok, blob, name) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const folder = await driveFolder(tok, attempt > 0);
+      const form = new FormData();
+      form.append('metadata', new Blob([JSON.stringify({ name, parents: [folder], mimeType: 'image/jpeg' })], { type: 'application/json' }));
+      form.append('file', blob, name);
+      const r = await gfetch(tok, 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', { method: 'POST', body: form });
+      if (r.ok) return (await r.json()).id;
+      if (r.status === 403) { const t = await r.text(); if (/storageQuota|quota/i.test(t)) throw new Error('Google Drive đã hết dung lượng.'); }
+      if (attempt === 2) throw new Error('Tải ảnh lên Drive lỗi (' + r.status + ')');
+      await new Promise((res) => setTimeout(res, 1200 * (attempt + 1)));
+    }
+  }
+  async function driveDelete(tok, id) {
+    const r = await gfetch(tok, `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (!r.ok && r.status !== 404) throw new Error('Xoá ảnh trên Drive lỗi (' + r.status + ')');
+  }
+  async function driveBlobUrl(tok, id) {
+    const r = await gfetch(tok, `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}?alt=media`);
+    if (!r.ok) throw new Error('Không tải được ảnh từ Drive (' + r.status + ')');
+    return URL.createObjectURL(await r.blob());
+  }
+  // Ảnh hàng nét cao cho Drive (~0,4–1MB)
+  async function compressHQ(src, lines) {
+    for (const [side, q] of [[2048, 0.85], [2048, 0.75], [1600, 0.75]]) {
+      const b = await toBlob(stamp(drawScaled(src, side), lines), q);
+      if (b.size <= 1.5 * 1024 * 1024) return b;
+    }
+    return toBlob(stamp(drawScaled(src, 1400), lines), 0.7);
+  }
+
   // ---------- Đọc tem: QR + tên khách ----------
   let zxingReady = false;
   function prepareZxing() {
@@ -434,9 +522,13 @@
     const tracking = $('f-tracking').value.trim().toUpperCase();
     const customer = $('f-customer').value.trim();
     if (!tracking || !photos.length || saving) return;
+    const tokP = driveOn ? ensureToken() : null;   // phải gọi ngay khi bấm
+    if (tokP) tokP.catch(() => {});
     saving = true; updateSaveBtn();
     const st = $('save-status');
     try {
+      let tok = null;
+      if (tokP) { status(st, '⏳ Đang đăng nhập Google Drive…'); tok = await tokP; }
       status(st, '⏳ Đang lấy giờ…');
       const { data: now, error: e1 } = await sb.rpc('server_now');
       if (e1) throw e1;
@@ -456,10 +548,18 @@
         saved.push({ path, size: labelCrop.size, kind: 'label' });
       }
       for (let i = 0; i < photos.length; i++) {
-        status(st, `⏳ Đang xử lý và tải ảnh ${i + 1}/${photos.length}…`);
-        const blob = await compressStamped(await loadBitmap(photos[i].file), lines);
+        status(st, `⏳ Đang xử lý và tải ảnh ${i + 1}/${photos.length}${tok ? ' lên Google Drive' : ''}…`);
         const path = `${folder}/${safeTrk}_${stampId}_${i + 1}.jpg`;
+        if (tok) {
+          const hq = await compressHQ(await loadBitmap(photos[i].file), lines);
+          try {
+            const id = await driveUpload(tok, hq, `${safeTrk}_${fmtTime(packedAt).replace(/[/: ]/g, '-')}_${i + 1}.jpg`);
+            saved.push({ drive: id, size: hq.size });
+          } catch (e) { await rollbackSaved(saved, tok); throw e; }
+        }
+        const blob = tok ? null : await compressStamped(await loadBitmap(photos[i].file), lines);
         let lastErr;
+        if (!tok) {
         for (let attempt = 0; attempt < 3; attempt++) {
           const { error } = await sb.storage.from(BUCKET).upload(path, blob, { contentType: 'image/jpeg', upsert: false });
           if (!error) { lastErr = null; break; }
@@ -467,11 +567,9 @@
           if (/exists|duplicate/i.test(error.message || '')) { lastErr = null; break; }
           await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
         }
-        if (lastErr) {
-          if (saved.length) await sb.storage.from(BUCKET).remove(saved.map((s) => s.path));
-          throw lastErr;
-        }
+        if (lastErr) { await rollbackSaved(saved, tok); throw lastErr; }
         saved.push({ path, size: blob.size });
+        }
         if (i === 0) {
           // ảnh nhỏ (~10KB) để hiện trong lưới tra cứu, đỡ tốn dung lượng mạng
           try {
@@ -483,12 +581,12 @@
         }
       }
       status(st, '⏳ Đang lưu đơn…');
-      const total = saved.reduce((a, s) => a + s.size, 0);
+      const total = saved.filter((x) => x.path).reduce((a, x) => a + x.size, 0);   // chỉ tính phần trên Supabase
       const { error: e2 } = await sb.from('orders').insert({
         tracking, customer, customer_norm: noAccent(customer), packed_at: packedAt.toISOString(),
         photos: saved, total_bytes: total,
       });
-      if (e2) { await sb.storage.from(BUCKET).remove(saved.map((s) => s.path)); throw e2; }
+      if (e2) { await rollbackSaved(saved, tok); throw e2; }
       status(st, '');
       toast(`✅ Đã lưu đơn ${tracking} lúc ${fmtTime(packedAt).slice(11)}`, 3500);
       resetPack();
@@ -503,8 +601,20 @@
   };
 
   // ---------- Tự dọn: xoá đơn quá 3 tháng, và xoá đơn cũ nhất khi gần đầy ----------
-  async function deleteOrders(rows) {
-    const paths = rows.flatMap((r) => (r.photos || []).map((p) => p.path));
+  async function rollbackSaved(saved, tok) {
+    try {
+      const paths = saved.filter((x) => x.path).map((x) => x.path);
+      if (paths.length) await sb.storage.from(BUCKET).remove(paths);
+      if (tok) for (const x of saved.filter((y) => y.drive)) await driveDelete(tok, x.drive).catch(() => {});
+    } catch { /* bỏ qua */ }
+  }
+  const hasDrive = (r) => (r.photos || []).some((p) => p.drive);
+  async function deleteOrders(rows, tok) {
+    for (const r of rows) for (const p of r.photos || []) if (p.drive) {
+      if (!tok) throw new Error('Cần đăng nhập Google để xoá ảnh trên Drive.');
+      await driveDelete(tok, p.drive);
+    }
+    const paths = rows.flatMap((r) => (r.photos || []).filter((p) => p.path).map((p) => p.path));
     for (let i = 0; i < paths.length; i += 500) {
       const { error } = await sb.storage.from(BUCKET).remove(paths.slice(i, i + 500));
       if (error) throw error;
@@ -522,11 +632,15 @@
     try {
       // 1) Quá hạn 3 tháng
       const cutoff = new Date(Date.now() - RETENTION_DAYS * 86400000).toISOString();
+      const tok = tokValid() ? gTok.t : null;   // ảnh trên Drive chỉ xoá được khi đang đăng nhập Google
       for (let k = 0; k < 20; k++) {
-        const { data, error } = await sb.from('orders').select('id,photos').lt('packed_at', cutoff).limit(200);
+        const { data, error } = await sb.from('orders').select('id,photos').lt('packed_at', cutoff)
+          .order('packed_at', { ascending: true }).limit(200);
         if (error) throw error;
-        if (!data.length) break;
-        await deleteOrders(data);
+        const ok = data.filter((r) => tok || !hasDrive(r));
+        if (!ok.length) break;
+        await deleteOrders(ok, tok);
+        if (ok.length < data.length) break;
       }
       // Đơn đi quá 3 tháng
       await sb.from('dispatches').delete().lt('day', cutoff.slice(0, 10));
@@ -542,9 +656,11 @@
           const batch = [];
           for (const r of data) {
             if (used <= TARGET_AFTER_TRIM) break;
+            if (hasDrive(r) && !tok) continue;
             batch.push(r); used -= Number(r.total_bytes || 0);
           }
-          await deleteOrders(batch);
+          if (!batch.length) break;
+          await deleteOrders(batch, tok);
           removed += batch.length;
           oldest = oldest || batch[0]?.packed_at;
           newestRemoved = batch[batch.length - 1]?.packed_at || newestRemoved;
@@ -569,7 +685,7 @@
     try {
       const used = await usedBytes();
       const pct = Math.round((used / (1024 * 1024 * 1024)) * 100);
-      $('usage').textContent = `Phiên bản 8 · Bộ nhớ ảnh: ${mb(used)} MB / 1.024 MB (${pct}%). Ảnh tự xoá sau 3 tháng.`;
+      $('usage').textContent = `Phiên bản 9 · Bộ nhớ ảnh: ${mb(used)} MB / 1.024 MB (${pct}%). Ảnh tự xoá sau 3 tháng.${driveOn ? ' Ảnh hàng lưu trên Google Drive.' : ''}`;
       let warn = '';
       if (used > 0.85 * 1024 * 1024 * 1024) warn = `⚠️ Bộ nhớ ảnh đã dùng ${pct}%. Khi gần đầy, app sẽ tự xoá các đơn cũ nhất.`;
       const tw = JSON.parse(storageGet('trim_warning') || 'null');
@@ -584,7 +700,7 @@
   const isProduct = (p) => !p.kind;
   function thumbPath(r) {
     const ph = r.photos || [];
-    return (ph.find((p) => p.kind === 'thumb') || ph.find(isProduct) || ph.find((p) => p.kind === 'label') || {}).path;
+    return (ph.find((p) => p.kind === 'thumb') || ph.find((p) => isProduct(p) && p.path) || ph.find((p) => p.kind === 'label') || {}).path;
   }
   function dayLabel(d) {
     const day = vnDate(d), today = vnDate(new Date()), yest = vnDate(Date.now() - 86400000);
@@ -703,23 +819,51 @@
       return head + '<img class="detail-photo" alt="">';
     }).join('');
     show('detail');
-    const paths = (r.photos || []).filter((p) => p.kind !== 'thumb').map((p) => p.path);
-    if (!paths.length) return;
-    const { data, error } = await sb.storage.from(BUCKET).createSignedUrls(paths, 3600);
-    if (error) { box.innerHTML = '<div class="status err">Không tải được ảnh.</div>'; return; }
+    const shown = (r.photos || []).filter((p) => p.kind !== 'thumb');
     const imgs = box.querySelectorAll('img');
-    data.forEach((d, i) => {
-      if (!d.signedUrl) return;
-      imgs[i].src = d.signedUrl;
-      imgs[i].onclick = () => window.open(d.signedUrl, '_blank');
-    });
+    const paths = shown.filter((p) => p.path).map((p) => p.path);
+    if (paths.length) {
+      const { data, error } = await sb.storage.from(BUCKET).createSignedUrls(paths, 3600);
+      if (error) box.insertAdjacentHTML('afterbegin', '<div class="status err">Không tải được ảnh.</div>');
+      const byPath = new Map((data || []).map((d) => [d.path, d.signedUrl]));
+      shown.forEach((p, i) => {
+        const u = p.path && byPath.get(p.path);
+        if (u) { imgs[i].src = u; imgs[i].onclick = () => window.open(u, '_blank'); }
+      });
+    }
+    if (shown.some((p) => p.drive)) loadDrivePhotos(r, shown, imgs);
+  }
+  async function loadDrivePhotos(r, shown, imgs) {
+    const box = $('detail-photos');
+    box.querySelector('.g-login')?.remove();
+    if (!tokValid()) {
+      box.insertAdjacentHTML('afterbegin', '<button class="btn primary big g-login" style="margin:8px 0">🔑 Đăng nhập Google để xem ảnh hàng</button>');
+      box.querySelector('.g-login').onclick = () => {
+        ensureToken().then(() => { if (current === r) loadDrivePhotos(r, shown, imgs); })
+          .catch((e) => toast(e.message || String(e), 4000));
+      };
+      return;
+    }
+    for (let i = 0; i < shown.length; i++) {
+      const p = shown[i]; if (!p.drive) continue;
+      try {
+        const u = await driveBlobUrl(gTok.t, p.drive);
+        if (current !== r) { URL.revokeObjectURL(u); return; }
+        imgs[i].src = u; imgs[i].onclick = () => window.open(u, '_blank');
+      } catch (e) {
+        if (!tokValid()) { loadDrivePhotos(r, shown, imgs); return; }
+        imgs[i].alt = 'Không tải được ảnh'; console.warn(e);
+      }
+    }
   }
   $('back-btn').onclick = () => show('search');
   $('delete-btn').onclick = async () => {
     if (!current) return;
+    const tokP = hasDrive(current) ? ensureToken() : Promise.resolve(null);
+    tokP.catch(() => {});
     if (!confirm(`Xoá đơn ${current.tracking} và toàn bộ ảnh? Không khôi phục được.`)) return;
     try {
-      await deleteOrders([current]);
+      await deleteOrders([current], await tokP);
       toast('Đã xoá đơn');
       lastResults = lastResults.filter((x) => x.id !== current.id);
       $('results').querySelector(`[data-id="${current.id}"]`)?.remove();
@@ -1082,5 +1226,5 @@
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 
   // để kiểm thử
-  window.__checkdon = { reportXlsx, reportImage, addShip, ship, scanLabel, readCodes, toBoxFromQR, readNameInBox, extractName, cropToBox, findToBox, flattenBlocks, readQR, readName, loadBitmap, compressStamped, noAccent, fmtTime };
+  window.__checkdon = { compressHQ, deleteOrders, reportXlsx, reportImage, addShip, ship, scanLabel, readCodes, toBoxFromQR, readNameInBox, extractName, cropToBox, findToBox, flattenBlocks, readQR, readName, loadBitmap, compressStamped, noAccent, fmtTime };
 })();
